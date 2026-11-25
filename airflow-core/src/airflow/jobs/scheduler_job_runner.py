@@ -158,6 +158,7 @@ if TYPE_CHECKING:
     from airflow.models.pool import PoolStats
     from airflow.serialization.definitions.dag import SerializedDAG
     from airflow.serialization.definitions.mappedoperator import Operator
+    from airflow.timetables.simple import PartitionFreshness
     from airflow.utils.sqlalchemy import CommitProhibitorGuard
 
 TI = TaskInstance
@@ -421,6 +422,9 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         # unreachable APDR is visible in scheduler logs without spamming every
         # tick.
         self._partition_unreachable_seen: set[tuple[str, str, str]] = set()
+        # Dag ids already warned about having partition freshness policies but no
+        # resolvable partition_date; same warn-once rationale as above.
+        self._partition_freshness_undated_seen: set[str] = set()
 
     @provide_session
     def heartbeat_callback(self, *, session: Session = NEW_SESSION) -> None:
@@ -2414,6 +2418,79 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             )
             return False
 
+    def _resolve_partition_freshness(
+        self,
+        *,
+        session: Session,
+        apdr: AssetPartitionDagRun,
+        freshness_policies: dict[SerializedAssetUniqueKey, PartitionFreshness],
+        partition_date: datetime | None,
+        last_event_at: datetime | None,
+        statuses: dict[SerializedAssetUniqueKey, bool],
+    ) -> list[AssetEvent]:
+        """
+        Record in *statuses* whether each partition freshness asset is satisfied for *apdr*.
+
+        An asset is satisfied by its latest event whose producing Dag run's
+        ``partition_date`` lies within ``[partition_date - max_age, partition_date]``.
+        The window follows the consumer partition's date, not the wall clock, so an old
+        partition is matched against the snapshots that were current at that date.
+        Without such an event, the policy's ``on_missing`` decides: ``"fire"`` satisfies
+        the asset, ``"wait"`` does not, and ``"fire_after_timeout"`` satisfies it once
+        ``timeout`` has passed since the last event was logged for *apdr*.
+
+        Returns the matched events, to be recorded as consumed by the new Dag run.
+        """
+        if partition_date is None and apdr.target_dag_id not in self._partition_freshness_undated_seen:
+            self.log.warning(
+                "Dag has partition_freshness assets but its partition has no partition_date; "
+                "they are treated as missing. The upstream assets must resolve a partition_date "
+                "(a temporal partition mapper, or a producer Dag run with a partition_date).",
+                dag_id=apdr.target_dag_id,
+                partition_key=apdr.partition_key,
+            )
+            self._partition_freshness_undated_seen.add(apdr.target_dag_id)
+
+        now = timezone.utcnow()
+        fresh_events: list[AssetEvent] = []
+        for key, policy in freshness_policies.items():
+            event = None
+            if partition_date is not None:
+                event = session.scalar(
+                    select(AssetEvent)
+                    .join(AssetModel, AssetModel.id == AssetEvent.asset_id)
+                    .join(
+                        DagRun,
+                        and_(
+                            DagRun.dag_id == AssetEvent.source_dag_id,
+                            DagRun.run_id == AssetEvent.source_run_id,
+                        ),
+                    )
+                    .where(
+                        AssetModel.name == key.name,
+                        AssetModel.uri == key.uri,
+                        AssetModel.active.has(),
+                        DagRun.partition_date >= partition_date - policy.max_age,
+                        DagRun.partition_date <= partition_date,
+                    )
+                    .order_by(DagRun.partition_date.desc(), AssetEvent.timestamp.desc(), AssetEvent.id.desc())
+                    .limit(1)
+                )
+            if event is not None:
+                statuses[key] = True
+                fresh_events.append(event)
+            elif policy.on_missing == "fire":
+                statuses[key] = True
+            elif policy.on_missing == "fire_after_timeout":
+                statuses[key] = (
+                    last_event_at is not None
+                    and policy.timeout is not None
+                    and now - last_event_at >= policy.timeout
+                )
+            else:
+                statuses[key] = False
+        return fresh_events
+
     def _resolve_partition_date(
         self,
         *,
@@ -2635,13 +2712,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         source_key_by_asset_per_apdr: dict[int, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
         # {apdr_id: {asset_id: (asset_name, asset_uri)}
         asset_info_per_apdr: dict[int, dict[int, tuple[str, str]]] = defaultdict(dict)
-        for apdr_id, asset_id, source_key, name, uri in session.execute(
+        # {apdr_id: time the latest event was logged for it}
+        last_event_at_per_apdr: dict[int, datetime] = {}
+        for apdr_id, asset_id, source_key, name, uri, logged_at in session.execute(
             select(
                 PartitionedAssetKeyLog.asset_partition_dag_run_id,
                 PartitionedAssetKeyLog.asset_id,
                 PartitionedAssetKeyLog.source_partition_key,
                 AssetModel.name,
                 AssetModel.uri,
+                PartitionedAssetKeyLog.created_at,
             )
             .join(AssetModel, AssetModel.id == PartitionedAssetKeyLog.asset_id)
             .where(
@@ -2657,6 +2737,8 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         ):
             source_key_by_asset_per_apdr[apdr_id][asset_id].add(source_key)
             asset_info_per_apdr[apdr_id][asset_id] = (name, uri)
+            if apdr_id not in last_event_at_per_apdr or logged_at > last_event_at_per_apdr[apdr_id]:
+                last_event_at_per_apdr[apdr_id] = logged_at
 
         evaluator = AssetEvaluator(session)
         for apdr in pending_apdrs:
@@ -2681,13 +2763,44 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     )
                 else:
                     statuses[key] = True
+
+            partition_date: datetime | None = None
+            fresh_events: list[AssetEvent] = []
+            freshness_policies: dict[SerializedAssetUniqueKey, PartitionFreshness] = {}
+            if timetable.partitioned:
+                for unique_key, _ in timetable.asset_condition.iter_assets():
+                    policy = timetable.get_partition_freshness(name=unique_key.name, uri=unique_key.uri)
+                    if policy is not None:
+                        freshness_policies[unique_key] = policy
+            if freshness_policies:
+                # Asset conditions only combine assets with AND / OR, so when the Dag
+                # cannot fire even with every freshness asset satisfied, skip their lookups.
+                if not evaluator.run(
+                    timetable.asset_condition,
+                    statuses=statuses | dict.fromkeys(freshness_policies, True),
+                ):
+                    continue
+                partition_date = self._resolve_partition_date(
+                    timetable=timetable,
+                    asset_infos=asset_info_per_apdr[apdr.id].values(),
+                    partition_key=apdr.partition_key,
+                    dag_id=apdr.target_dag_id,
+                    carried_partition_date=apdr.partition_date,
+                )
+                fresh_events = self._resolve_partition_freshness(
+                    session=session,
+                    apdr=apdr,
+                    freshness_policies=freshness_policies,
+                    partition_date=partition_date,
+                    last_event_at=last_event_at_per_apdr.get(apdr.id),
+                    statuses=statuses,
+                )
             if not evaluator.run(timetable.asset_condition, statuses=statuses):
                 continue
 
             partition_dag_ids.add(apdr.target_dag_id)
             run_after = timezone.utcnow()
-            partition_date: datetime | None = None
-            if timetable.partitioned:
+            if timetable.partitioned and not freshness_policies:
                 partition_date = self._resolve_partition_date(
                     timetable=timetable,
                     asset_infos=asset_info_per_apdr[apdr.id].values(),
@@ -2717,6 +2830,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 )
             )
             dag_run.consumed_asset_events.extend(asset_events)
+            dag_run.consumed_asset_events.extend(fresh_events)
             session.flush()
             apdr.created_dag_run_id = dag_run.id
             session.flush()

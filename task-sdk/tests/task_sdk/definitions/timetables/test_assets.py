@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import timedelta
 
 import pytest
 
@@ -28,6 +29,7 @@ from airflow.sdk import (
     DayWindow,
     IdentityMapper,
     PartitionedAssetTimetable,
+    PartitionFreshness,
     RollupMapper,
     StartOfDayMapper,
 )
@@ -164,3 +166,99 @@ def test_custom_asset_condition_requires_batching():
 
     with pytest.raises(AirflowTimetableInvalid, match="batch_asset_events=True"):
         AssetTriggeredTimetable(condition, batch_asset_events=False).validate()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        pytest.param({"max_age": 7}, "max_age must be a non-negative timedelta", id="max_age_not_timedelta"),
+        pytest.param(
+            {"max_age": timedelta(days=-1)}, "max_age must be a non-negative timedelta", id="negative_max_age"
+        ),
+        pytest.param(
+            {"max_age": timedelta(days=7), "on_missing": "skip"}, "on_missing must be one of", id="bad_mode"
+        ),
+        pytest.param(
+            {"max_age": timedelta(days=7), "on_missing": "fire_after_timeout"},
+            "requires a positive timedelta timeout",
+            id="timeout_missing",
+        ),
+        pytest.param(
+            {"max_age": timedelta(days=7), "on_missing": "fire_after_timeout", "timeout": timedelta(0)},
+            "requires a positive timedelta timeout",
+            id="timeout_zero",
+        ),
+        pytest.param(
+            {"max_age": timedelta(days=7), "on_missing": "wait", "timeout": timedelta(hours=1)},
+            "timeout is only used with",
+            id="timeout_without_fire_after_timeout",
+        ),
+    ],
+)
+def test_partition_freshness_rejects_invalid_arguments(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        PartitionFreshness(**kwargs)
+
+
+def test_partition_freshness_validates():
+    daily, weekly, monthly = Asset("daily"), Asset("weekly"), Asset("monthly")
+    PartitionedAssetTimetable(
+        assets=daily & (weekly | monthly),
+        partition_freshness={
+            weekly: PartitionFreshness(max_age=timedelta(days=7), on_missing="wait"),
+            monthly: PartitionFreshness(
+                max_age=timedelta(days=31), on_missing="fire_after_timeout", timeout=timedelta(hours=2)
+            ),
+        },
+    ).validate()
+
+
+_FRESH = PartitionFreshness(max_age=timedelta(days=7))
+
+
+@pytest.mark.parametrize(
+    ("assets", "freshness", "mappers", "match"),
+    [
+        pytest.param(
+            Asset("daily") & Asset("weekly"),
+            {Asset("daily") & Asset("weekly"): _FRESH},
+            {},
+            "keys must be Asset instances",
+            id="key_not_asset",
+        ),
+        pytest.param(
+            Asset("daily") & Asset("weekly"),
+            {Asset("weekly"): timedelta(days=7)},
+            {},
+            "values must be PartitionFreshness",
+            id="value_not_freshness",
+        ),
+        pytest.param(
+            Asset("daily") & Asset("weekly"),
+            {Asset("monthly"): _FRESH},
+            {},
+            "'monthly' is not part of the timetable's assets",
+            id="asset_not_in_condition",
+        ),
+        pytest.param(
+            Asset("daily") & Asset("weekly"),
+            {Asset("weekly"): _FRESH},
+            {Asset("weekly"): IdentityMapper()},
+            "both partition_freshness and partition_mapper_config",
+            id="asset_also_has_mapper",
+        ),
+        pytest.param(
+            Asset("weekly"),
+            {Asset("weekly"): _FRESH},
+            {},
+            "At least one asset must not be in partition_freshness",
+            id="only_freshness_assets",
+        ),
+    ],
+)
+def test_partition_freshness_invalid_timetable(assets, freshness, mappers, match):
+    timetable = PartitionedAssetTimetable(
+        assets=assets, partition_mapper_config=mappers, partition_freshness=freshness
+    )
+    with pytest.raises(AirflowTimetableInvalid, match=match):
+        timetable.validate()

@@ -143,6 +143,7 @@ from airflow.sdk import (
     HourWindow,
     IdentityMapper,
     MinimumCount,
+    PartitionFreshness,
     RollupMapper,
     SegmentWindow,
     StartOfDayMapper,
@@ -14471,19 +14472,15 @@ def clear_asset_partition_rows() -> Iterator:
     clear_db_pakl()
 
 
-def _produce_and_register_asset_event(
+def _produce_asset_event(
     *,
     dag_id: str,
     asset: Asset,
     partition_key: str,
     session: Session,
     dag_maker: DagMaker,
-    expected_partition_key: str | None = None,
     partition_date: datetime.datetime | None = None,
-) -> AssetPartitionDagRun:
-    if expected_partition_key is None:
-        expected_partition_key = partition_key
-
+) -> AssetEvent:
     with dag_maker(dag_id=dag_id, schedule=PartitionedAtRuntime(), session=session) as dag:
         EmptyOperator(task_id="hi", outlets=[asset])
 
@@ -14513,7 +14510,30 @@ def _produce_and_register_asset_event(
     )
     assert event is not None
     assert event.partition_key == partition_key
+    return event
 
+
+def _produce_and_register_asset_event(
+    *,
+    dag_id: str,
+    asset: Asset,
+    partition_key: str,
+    session: Session,
+    dag_maker: DagMaker,
+    expected_partition_key: str | None = None,
+    partition_date: datetime.datetime | None = None,
+) -> AssetPartitionDagRun:
+    if expected_partition_key is None:
+        expected_partition_key = partition_key
+
+    event = _produce_asset_event(
+        dag_id=dag_id,
+        asset=asset,
+        partition_key=partition_key,
+        session=session,
+        dag_maker=dag_maker,
+        partition_date=partition_date,
+    )
     apdr = session.scalar(
         select(AssetPartitionDagRun)
         .join(
@@ -15249,6 +15269,144 @@ def test_consumer_dag_run_partition_date_identity_passthrough(dag_maker: DagMake
     assert dag_run is not None
     assert dag_run.partition_key == "2026-05-20T01:00:00"
     assert dag_run.partition_date == source_partition_date
+
+
+def _setup_partition_freshness_consumer(
+    *, dag_maker: DagMaker, session: Session, freshness: PartitionFreshness
+) -> tuple[Asset, Asset]:
+    daily = Asset(name="daily")
+    weekly = Asset(name="weekly")
+    with dag_maker(
+        dag_id="freshness-consumer",
+        schedule=PartitionedAssetTimetable(
+            assets=daily & weekly,
+            default_partition_mapper=IdentityMapper(),
+            partition_freshness={weekly: freshness},
+        ),
+        session=session,
+    ):
+        EmptyOperator(task_id="hi")
+    session.commit()
+    return daily, weekly
+
+
+@pytest.mark.need_serialized_dag
+@pytest.mark.usefixtures("clear_asset_partition_rows")
+@pytest.mark.parametrize(
+    ("partition_date", "weekly_offsets_days", "on_missing", "expected_consumed_offset_days"),
+    [
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [-6], "wait", -6, id="fresh"),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [-7], "wait", -7, id="fresh-at-max-age"),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [0], "wait", 0, id="fresh-same-date"),
+        pytest.param(
+            pendulum.datetime(2026, 5, 20, tz="UTC"), [-6, -1, -13], "wait", -1, id="latest-fresh-chosen"
+        ),
+        pytest.param(
+            # Re-running an old partition: matched against snapshots current at that date,
+            # not newer ones produced since.
+            pendulum.datetime(2026, 3, 20, tz="UTC"),
+            [-3, 7, 60],
+            "wait",
+            -3,
+            id="old-partition-ignores-newer-snapshots",
+        ),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [-8], "wait", None, id="stale-wait"),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [1], "wait", None, id="future-wait"),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [], "wait", None, id="missing-wait"),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [-8], "fire", None, id="stale-fire"),
+        pytest.param(pendulum.datetime(2026, 5, 20, tz="UTC"), [], "fire", None, id="missing-fire"),
+        pytest.param(None, [0], "wait", None, id="undated-partition-wait"),
+        pytest.param(None, [0], "fire", None, id="undated-partition-fire"),
+    ],
+)
+def test_partition_freshness(
+    dag_maker: DagMaker,
+    session: Session,
+    partition_date: datetime.datetime | None,
+    weekly_offsets_days: list[int],
+    on_missing: str,
+    expected_consumed_offset_days: int | None,
+):
+    daily, weekly = _setup_partition_freshness_consumer(
+        dag_maker=dag_maker,
+        session=session,
+        freshness=PartitionFreshness(max_age=timedelta(days=7), on_missing=on_missing),
+    )
+    runner = SchedulerJobRunner(
+        job=Job(job_type=SchedulerJobRunner.job_type), executors=[MockExecutor(do_update=False)]
+    )
+    reference_date = partition_date or pendulum.datetime(2026, 5, 20, tz="UTC")
+    weekly_events = {
+        offset: _produce_asset_event(
+            dag_id=f"weekly-producer-{i}",
+            asset=weekly,
+            partition_key=f"weekly-{i}",
+            partition_date=reference_date + timedelta(days=offset),
+            session=session,
+            dag_maker=dag_maker,
+        )
+        for i, offset in enumerate(weekly_offsets_days)
+    }
+    apdr = _produce_and_register_asset_event(
+        dag_id="daily-producer",
+        asset=daily,
+        partition_key="2026-05-20",
+        partition_date=partition_date,
+        session=session,
+        dag_maker=dag_maker,
+    )
+
+    partition_dags = runner._create_dagruns_for_partitioned_asset_dags(session=session)
+
+    session.refresh(apdr)
+    if expected_consumed_offset_days is None and on_missing == "wait":
+        assert apdr.created_dag_run_id is None
+        assert partition_dags == set()
+        return
+
+    assert partition_dags == {"freshness-consumer"}
+    dag_run = session.scalar(select(DagRun).where(DagRun.id == apdr.created_dag_run_id))
+    assert dag_run is not None
+    consumed_weekly = [e.id for e in dag_run.consumed_asset_events if e.asset.name == "weekly"]
+    if expected_consumed_offset_days is None:
+        assert consumed_weekly == []
+    else:
+        assert consumed_weekly == [weekly_events[expected_consumed_offset_days].id]
+
+
+@pytest.mark.need_serialized_dag
+@pytest.mark.usefixtures("clear_asset_partition_rows")
+def test_partition_freshness_fire_after_timeout(dag_maker: DagMaker, session: Session):
+    daily, _ = _setup_partition_freshness_consumer(
+        dag_maker=dag_maker,
+        session=session,
+        freshness=PartitionFreshness(
+            max_age=timedelta(days=7), on_missing="fire_after_timeout", timeout=timedelta(hours=2)
+        ),
+    )
+    runner = SchedulerJobRunner(
+        job=Job(job_type=SchedulerJobRunner.job_type), executors=[MockExecutor(do_update=False)]
+    )
+    start = pendulum.datetime(2026, 5, 20, 6, tz="UTC")
+    with time_machine.travel(start, tick=False):
+        apdr = _produce_and_register_asset_event(
+            dag_id="daily-producer",
+            asset=daily,
+            partition_key="2026-05-20",
+            partition_date=pendulum.datetime(2026, 5, 20, tz="UTC"),
+            session=session,
+            dag_maker=dag_maker,
+        )
+
+    with time_machine.travel(start + timedelta(hours=2) - timedelta(seconds=1), tick=False):
+        assert runner._create_dagruns_for_partitioned_asset_dags(session=session) == set()
+    session.refresh(apdr)
+    assert apdr.created_dag_run_id is None
+
+    with time_machine.travel(start + timedelta(hours=2), tick=False):
+        assert runner._create_dagruns_for_partitioned_asset_dags(session=session) == {"freshness-consumer"}
+    session.refresh(apdr)
+    assert apdr.created_dag_run_id is not None
 
 
 @pytest.mark.need_serialized_dag

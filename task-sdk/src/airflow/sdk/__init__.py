@@ -77,6 +77,7 @@ __all__ = [
     "ParamsDict",
     "PartitionedAtRuntime",
     "PartitionedAssetTimetable",
+    "PartitionFreshness",
     "PartitionMapper",
     "PokeReturnValue",
     "ProductMapper",
@@ -229,6 +230,7 @@ if TYPE_CHECKING:
         AssetTriggeredTimetable,
         PartitionedAssetTimetable,
         PartitionedAtRuntime,
+        PartitionFreshness,
     )
     from airflow.sdk.definitions.timetables.events import EventsTimetable
     from airflow.sdk.definitions.timetables.interval import (
@@ -309,6 +311,7 @@ __lazy_imports: dict[str, tuple[str, str]] = {
     "ParamsDict": (".definitions.param", "ParamsDict"),
     "PartitionedAtRuntime": (".definitions.timetables.assets", "PartitionedAtRuntime"),
     "PartitionedAssetTimetable": (".definitions.timetables.assets", "PartitionedAssetTimetable"),
+    "PartitionFreshness": (".definitions.timetables.assets", "PartitionFreshness"),
     "PartitionMapper": (".definitions.partition_mappers.base", "PartitionMapper"),
     "PokeReturnValue": (".bases.sensor", "PokeReturnValue"),
     "ProductMapper": (".definitions.partition_mappers.product", "ProductMapper"),

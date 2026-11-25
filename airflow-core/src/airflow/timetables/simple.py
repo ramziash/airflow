@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import attrs
@@ -33,9 +33,14 @@ from airflow.serialization.definitions.assets import (
     SerializedAssetAll,
     SerializedAssetBase,
     SerializedAssetNameRef,
+    SerializedAssetUniqueKey,
     SerializedAssetUriRef,
 )
-from airflow.serialization.encoders import encode_asset_like, encode_partition_mapper
+from airflow.serialization.encoders import (
+    encode_asset_like,
+    encode_partition_freshness_config,
+    encode_partition_mapper,
+)
 from airflow.timetables.base import DagRunInfo, DataInterval, PartitionMapperInfo, Timetable
 
 try:
@@ -304,6 +309,29 @@ class AssetTriggeredTimetable(_TrivialTimetable):
 DEFAULT_PARTITION_MAPPER = IdentityMapper()
 
 
+@attrs.define(frozen=True, kw_only=True)
+class PartitionFreshness:
+    """
+    Core counterpart of :class:`airflow.sdk.PartitionFreshness`.
+
+    Validation happens in the SDK class at Dag parse time; this class only carries
+    the deserialized values for the scheduler.
+    """
+
+    max_age: timedelta
+    on_missing: str = "fire"
+    timeout: timedelta | None = None
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any]) -> PartitionFreshness:
+        timeout = data.get("timeout")
+        return cls(
+            max_age=timedelta(seconds=data["max_age"]),
+            on_missing=data["on_missing"],
+            timeout=timedelta(seconds=timeout) if timeout is not None else None,
+        )
+
+
 @attrs.define(eq=False, repr=False, kw_only=True, slots=False)
 class PartitionedAssetTimetable(AssetTriggeredTimetable):
     """Asset-driven timetable that listens for partitioned assets."""
@@ -321,14 +349,28 @@ class PartitionedAssetTimetable(AssetTriggeredTimetable):
         converter=attrs.converters.default_if_none(factory=dict),  # type: ignore[misc]
     )
     default_partition_mapper: PartitionMapper = DEFAULT_PARTITION_MAPPER
+    partition_freshness: dict[SerializedAssetBase, PartitionFreshness] = attrs.field(
+        factory=dict,
+        converter=attrs.converters.default_if_none(factory=dict),  # type: ignore[misc]
+    )
     batch_asset_events: bool = attrs.field(
         default=attrs.Factory(_get_default_batch_asset_events, takes_self=True)
     )
     _name_to_partition_mapper: dict[str, PartitionMapper] = attrs.field(factory=dict, init=False)
     _uri_to_partition_mapper: dict[str, PartitionMapper] = attrs.field(factory=dict, init=False)
+    _freshness_by_key: dict[SerializedAssetUniqueKey, PartitionFreshness] = attrs.field(
+        factory=dict, init=False
+    )
 
     def __attrs_post_init__(self) -> None:
         self._build_name_uri_mapping()
+        for base_asset, freshness in self.partition_freshness.items():
+            for unique_key, _ in base_asset.iter_assets():
+                self._freshness_by_key[unique_key] = freshness
+
+    def get_partition_freshness(self, *, name: str, uri: str) -> PartitionFreshness | None:
+        """Return the :class:`PartitionFreshness` configured for the asset, or ``None``."""
+        return self._freshness_by_key.get(SerializedAssetUniqueKey(name=name, uri=uri))
 
     def get_batching_requirement(self) -> str | None:
         if any(
@@ -450,7 +492,11 @@ class PartitionedAssetTimetable(AssetTriggeredTimetable):
                 for asset, partition_mapper in self.partition_mapper_config.items()
             ],
             "default_partition_mapper": encode_partition_mapper(self.default_partition_mapper),
-        }
+        } | (
+            {"partition_freshness": encode_partition_freshness_config(self.partition_freshness)}
+            if self.partition_freshness
+            else {}
+        )
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> PartitionedAssetTimetable:
@@ -467,6 +513,10 @@ class PartitionedAssetTimetable(AssetTriggeredTimetable):
             partition_mapper_config={
                 decode_asset_like(ser_asest): decode_partition_mapper(ser_partition_mapper)
                 for ser_asest, ser_partition_mapper in partition_mapper_mappping_data
+            },
+            partition_freshness={
+                decode_asset_like(ser_asset): PartitionFreshness.deserialize(ser_freshness)
+                for ser_asset, ser_freshness in data.get("partition_freshness", [])
             },
         )
         return timetable

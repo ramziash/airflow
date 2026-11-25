@@ -21,6 +21,7 @@ import concurrent.futures
 import logging
 import threading
 from collections import Counter
+from datetime import timedelta
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -54,7 +55,7 @@ from airflow.partition_mappers.temporal import FanOutMapper, StartOfWeekMapper
 from airflow.partition_mappers.window import WeekWindow
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk.definitions.asset import Asset
-from airflow.sdk.definitions.timetables.assets import PartitionedAssetTimetable
+from airflow.sdk.definitions.timetables.assets import PartitionedAssetTimetable, PartitionFreshness
 from airflow.utils.session import create_session
 
 from tests_common.test_utils.asserts import capture_orm_selects
@@ -1010,6 +1011,37 @@ class TestAssetManager:
         session.flush()
 
         assert session.scalar(select(func.count()).select_from(AssetDagRunQueue)) == 0
+
+    @pytest.mark.usefixtures("testing_dag_bundle")
+    def test_partition_freshness_asset_does_not_queue_partition(self, session, dag_maker, mock_task_instance):
+        _clear_partition_db()
+
+        daily = Asset(uri="s3://bucket/daily", name="daily")
+        weekly = Asset(uri="s3://bucket/weekly", name="weekly")
+        with dag_maker(
+            dag_id="freshness_consumer",
+            schedule=PartitionedAssetTimetable(
+                assets=daily & weekly,
+                partition_freshness={weekly: PartitionFreshness(max_age=timedelta(days=7))},
+            ),
+            serialized=True,
+        ):
+            EmptyOperator(task_id="t")
+        dag_maker.create_dagrun()
+        dag_maker.sync_dagbag_to_db()
+
+        AssetManager.register_asset_change(
+            task_instance=mock_task_instance, asset=weekly, session=session, partition_key="2024-06-03"
+        )
+        session.flush()
+        assert session.scalar(select(func.count()).select_from(AssetPartitionDagRun)) == 0
+        assert session.scalar(select(func.count()).select_from(PartitionedAssetKeyLog)) == 0
+
+        AssetManager.register_asset_change(
+            task_instance=mock_task_instance, asset=daily, session=session, partition_key="2024-06-03"
+        )
+        session.flush()
+        assert session.scalar(select(func.count()).select_from(AssetPartitionDagRun)) == 1
 
     @pytest.mark.parametrize(
         ("cap", "expect_trip"),

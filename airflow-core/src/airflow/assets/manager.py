@@ -543,10 +543,15 @@ class AssetManager(LoggingMixin):
             if TYPE_CHECKING:
                 assert isinstance(timetable, PartitionedAssetTimetable)
 
-            fingerprint = compute_rollup_fingerprint(timetable)
-
             if (asset_model := session.scalar(select(AssetModel).where(AssetModel.id == asset_id))) is None:
                 raise RuntimeError(f"Could not find asset for asset_id={asset_id}")
+
+            # The scheduler looks these events up by partition date when it evaluates
+            # the target Dag's pending runs; they never start a pending run themselves.
+            if timetable.get_partition_freshness(name=asset_model.name, uri=asset_model.uri) is not None:
+                continue
+
+            fingerprint = compute_rollup_fingerprint(timetable)
 
             mapper = timetable.get_partition_mapper(name=asset_model.name, uri=asset_model.uri)
             try:

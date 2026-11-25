@@ -75,6 +75,7 @@ from airflow.sdk.definitions.timetables.assets import (
     AssetTriggeredTimetable,
     PartitionedAssetTimetable,
     PartitionedAtRuntime,
+    PartitionFreshness,
 )
 from airflow.sdk.definitions.timetables.simple import ContinuousTimetable, NullTimetable, OnceTimetable
 from airflow.sdk.definitions.timetables.trigger import CronPartitionTimetable
@@ -103,12 +104,15 @@ from airflow.timetables.base import Timetable as CoreTimetable
 from airflow.utils.docs import get_docs_url
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from dateutil.relativedelta import relativedelta
 
     from airflow.sdk.definitions._internal.expandinput import ExpandInput
     from airflow.sdk.definitions.asset import BaseAsset
     from airflow.sdk.definitions.deadline import DeadlineAlert
     from airflow.sdk.definitions.partition_mappers.wait_policy import WaitPolicy
+    from airflow.timetables.simple import PartitionFreshness as CorePartitionFreshness
     from airflow.triggers.base import BaseEventTrigger
 
     T = TypeVar("T")
@@ -522,7 +526,7 @@ class _Serializer:
 
     @serialize_timetable.register
     def _(self, timetable: PartitionedAssetTimetable) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "asset_condition": encode_asset_like(timetable.asset_condition),
             "batch_asset_events": timetable.batch_asset_events,
             "default_partition_mapper": encode_partition_mapper(timetable.default_partition_mapper),
@@ -531,6 +535,9 @@ class _Serializer:
                 for asset, partition_mapper in timetable.partition_mapper_config.items()
             ],
         }
+        if timetable.partition_freshness:
+            data["partition_freshness"] = encode_partition_freshness_config(timetable.partition_freshness)
+        return data
 
     BUILTIN_PARTITION_MAPPERS: dict[type, str] = {
         AllowedKeyMapper: "airflow.partition_mappers.allowed_key.AllowedKeyMapper",
@@ -817,6 +824,30 @@ def encode_window(var: Window | CoreWindow) -> dict[str, Any]:
         Encoding.TYPE: qn,
         Encoding.VAR: _serializer.serialize_window(var),
     }
+
+
+def encode_partition_freshness_config(
+    config: Mapping[Any, PartitionFreshness | CorePartitionFreshness],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """
+    Encode a ``partition_freshness`` mapping of assets to SDK or core ``PartitionFreshness``.
+
+    The caller omits the key from the serialized timetable when the mapping is
+    empty, so Dags not using it keep their existing serialized hash.
+
+    :meta private:
+    """
+    return [
+        (
+            encode_asset_like(asset),
+            {
+                "max_age": freshness.max_age.total_seconds(),
+                "on_missing": freshness.on_missing,
+                "timeout": freshness.timeout.total_seconds() if freshness.timeout is not None else None,
+            },
+        )
+        for asset, freshness in config.items()
+    ]
 
 
 def encode_wait_policy(var: WaitPolicy | CoreWaitPolicy) -> dict[str, Any]:

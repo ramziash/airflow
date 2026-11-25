@@ -122,6 +122,7 @@ from airflow.sdk.definitions.timetables.assets import (
     AssetTriggeredTimetable,
     PartitionedAssetTimetable,
     PartitionedAtRuntime,
+    PartitionFreshness,
 )
 from airflow.sdk.definitions.timetables.events import EventsTimetable
 from airflow.sdk.definitions.timetables.interval import (
@@ -199,6 +200,7 @@ __all__ = [
     "PokeReturnValue",
     "PartitionedAtRuntime",
     "PartitionedAssetTimetable",
+    "PartitionFreshness",
     "PartitionMapper",
     "ProductMapper",
     "QuarterWindow",

@@ -248,6 +248,8 @@ Timetables
 
 .. autoapiclass:: airflow.sdk.PartitionedAssetTimetable
 
+.. autoapiclass:: airflow.sdk.PartitionFreshness
+
 
 Partition Mapper
 ----------------

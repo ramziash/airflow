@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         SerializedAssetRef,
         SerializedAssetUniqueKey,
     )
+    from airflow.timetables.simple import PartitionFreshness
     from airflow.utils.types import DagRunType
 
 
@@ -287,6 +288,15 @@ class Timetable(Protocol):
             f"partition mapper (asset name={name!r}, uri={uri!r})."
         )
         raise NotImplementedError(msg)
+
+    def get_partition_freshness(self, *, name: str, uri: str) -> PartitionFreshness | None:
+        """
+        Return the partition freshness policy for the asset identified by *name* and *uri*.
+
+        An asset with a policy is matched by partition date range rather than by exact
+        partition key. The default returns ``None`` for every asset.
+        """
+        return None
 
     def iter_partition_dagrun_infos(
         self,

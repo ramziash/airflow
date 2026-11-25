@@ -1148,6 +1148,59 @@ classes, so ``DayWindow(direction=Window.Direction.BACKWARD)`` holds a downstrea
 run until the twenty-four hours *preceding* midnight of the downstream key have
 all arrived.
 
+Optional and slower-cadence assets: ``partition_freshness``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default every asset in a ``PartitionedAssetTimetable`` must produce the exact
+partition the Dag run is for. A daily Dag that also reads a weekly or monthly
+snapshot usually only needs a *recent enough* snapshot instead. Configure those
+assets in ``partition_freshness`` with a :class:`~airflow.sdk.PartitionFreshness`:
+
+.. code-block:: python
+
+    from datetime import timedelta
+
+    from airflow.sdk import PartitionedAssetTimetable, PartitionFreshness, StartOfDayMapper
+
+    PartitionedAssetTimetable(
+        assets=orders & customers & payments & refunds & weekly_fx_rates & monthly_segments,
+        default_partition_mapper=StartOfDayMapper(),
+        partition_freshness={
+            weekly_fx_rates: PartitionFreshness(max_age=timedelta(days=7), on_missing="wait"),
+            monthly_segments: PartitionFreshness(
+                max_age=timedelta(days=31),
+                on_missing="fire_after_timeout",
+                timeout=timedelta(hours=2),
+            ),
+        },
+    )
+
+The four daily assets still match the Dag run's partition exactly. A freshness
+asset is satisfied by its latest event whose producing Dag run's ``partition_date``
+lies within ``[partition_date - max_age, partition_date]`` of the Dag run being
+created. The window follows the Dag run's partition date rather than the current
+time, so creating a Dag run for an old partition (for example a backfilled date two
+months ago) uses the snapshot that was current at that date and ignores newer ones.
+The matched event is recorded in the Dag run's consumed asset events.
+
+When no event falls within the window, ``on_missing`` decides what happens:
+
+* ``"fire"`` (default) — create the Dag run without this asset.
+* ``"wait"`` — hold the Dag run until a recent enough event arrives.
+* ``"fire_after_timeout"`` — hold the Dag run for up to ``timeout`` after the last
+  event for its partition arrived, then create it without this asset.
+
+Notes:
+
+* Events of freshness assets never create Dag runs on their own, so at least one
+  asset of the timetable must not be in ``partition_freshness``.
+* Partition mappers are not applied to freshness assets; do not configure them in
+  ``partition_mapper_config``.
+* Only events produced by a Dag run with a ``partition_date`` are considered.
+  Events from manual API calls or external triggers are ignored.
+* If the Dag run's partition has no ``partition_date`` (no temporal partition mapper
+  and no dated producer), freshness assets are treated as missing.
+
 Custom partition mappers, windows, and timetables in plugins
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

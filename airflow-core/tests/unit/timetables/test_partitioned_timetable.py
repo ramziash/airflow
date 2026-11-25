@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
+from datetime import timedelta
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -31,11 +32,15 @@ from airflow.partition_mappers.base import RollupMapper
 from airflow.partition_mappers.identity import IdentityMapper as IdentityMapper
 from airflow.partition_mappers.temporal import StartOfDayMapper
 from airflow.partition_mappers.window import DayWindow
-from airflow.sdk import Asset, AssetAlias
+from airflow.sdk import Asset, AssetAlias, PartitionFreshness as SDKPartitionFreshness
+from airflow.sdk.definitions.timetables.assets import (
+    PartitionedAssetTimetable as SDKPartitionedAssetTimetable,
+)
+from airflow.serialization.decoders import decode_timetable
 from airflow.serialization.definitions.assets import SerializedAsset
-from airflow.serialization.encoders import ensure_serialized_asset
+from airflow.serialization.encoders import encode_timetable, ensure_serialized_asset
 from airflow.serialization.enums import DagAttributeTypes
-from airflow.timetables.simple import PartitionedAssetTimetable
+from airflow.timetables.simple import PartitionedAssetTimetable, PartitionFreshness
 
 from tests_common.test_utils.config import conf_vars
 
@@ -262,6 +267,35 @@ class TestPartitionedAssetTimetable:
         assert isinstance(timetable.default_partition_mapper, IdentityMapper)
         assert isinstance(timetable.partition_mapper_config[ser_asset], IdentityMapper)
         assert timetable.batch_asset_events is True
+
+    def test_partition_freshness_round_trip(self):
+        daily, weekly, monthly = Asset("daily"), Asset("weekly"), Asset("monthly")
+        sdk_timetable = SDKPartitionedAssetTimetable(
+            assets=daily & weekly & monthly,
+            partition_freshness={
+                weekly: SDKPartitionFreshness(max_age=timedelta(days=7), on_missing="wait"),
+                monthly: SDKPartitionFreshness(
+                    max_age=timedelta(days=31), on_missing="fire_after_timeout", timeout=timedelta(hours=2)
+                ),
+            },
+        )
+        serialized = encode_timetable(sdk_timetable)
+        timetable = decode_timetable(serialized)
+        assert isinstance(timetable, PartitionedAssetTimetable)
+
+        assert timetable.get_partition_freshness(name="daily", uri="daily") is None
+        assert timetable.get_partition_freshness(name="weekly", uri="weekly") == PartitionFreshness(
+            max_age=timedelta(days=7), on_missing="wait"
+        )
+        expected_monthly = PartitionFreshness(
+            max_age=timedelta(days=31), on_missing="fire_after_timeout", timeout=timedelta(hours=2)
+        )
+        assert timetable.get_partition_freshness(name="monthly", uri="monthly") == expected_monthly
+        assert timetable.serialize() == serialized["__var"]
+
+    def test_serialize_omits_empty_partition_freshness(self):
+        timetable = PartitionedAssetTimetable(assets=ensure_serialized_asset(Asset("test")))
+        assert "partition_freshness" not in timetable.serialize()
 
     def test_serialize_deserialize_batch_asset_events_false(self):
         """Serialize/deserialize round-trip preserves batch_asset_events=False."""
